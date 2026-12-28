@@ -23,6 +23,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Version state and in-app update.
@@ -36,6 +38,8 @@ final class Updates {
 
     private static final String LATEST =
             "https://api.github.com/repos/SmartReFleX/UV-Studio-Mobile/releases/latest";
+    private static final String WEB =
+            "https://github.com/SmartReFleX/UV-Studio-Mobile";
 
     private static TextView chip;
     private static String latestVersion = "";
@@ -67,35 +71,109 @@ final class Updates {
             chip.setOnClickListener(null);
         }
         Thread thread = new Thread(() -> {
+            String version = "";
+            String apkUrl = "";
+            String pageUrl = "";
             try {
                 JSONObject json = new JSONObject(fetch(LATEST));
                 String tag = json.optString("tag_name", "").trim();
-                String page = json.optString("html_url", "").trim();
-                String apk = "";
-                JSONArray assets = json.optJSONArray("assets");
-                if (assets != null) {
-                    for (int i = 0; i < assets.length(); i++) {
-                        JSONObject asset = assets.getJSONObject(i);
-                        String name = asset.optString("name", "");
-                        if (name.endsWith(".apk")) {
-                            apk = asset.optString("browser_download_url", "");
-                            break;
+                pageUrl = json.optString("html_url", "").trim();
+                if (!tag.isEmpty()) {
+                    version = tag.replaceFirst("(?i)^v", "");
+                    JSONArray assets = json.optJSONArray("assets");
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            JSONObject asset = assets.getJSONObject(i);
+                            String name = asset.optString("name", "");
+                            if (name.endsWith(".apk")) {
+                                apkUrl = asset.optString("browser_download_url", "");
+                                break;
+                            }
                         }
                     }
                 }
-                if (tag.isEmpty()) return;
-
-                final String version = tag.replaceFirst("(?i)^v", "");
-                final String apkUrl = apk;
-                final String pageUrl = page;
-                final boolean newer = Catalog.compareVersions(version, app.versionName()) > 0;
-                app.runOnUiThread(() -> apply(app, version, apkUrl, pageUrl, newer));
             } catch (Exception ignored) {
-                app.runOnUiThread(() -> apply(app, "", "", "", false));
+                /* API rate limit or offline: try the release page below */
             }
+            if (version.isEmpty()) {
+                try {
+                    String[] web = latestFromWeb();
+                    if (web != null) {
+                        version = web[0];
+                        apkUrl = web[1];
+                        pageUrl = web[2];
+                    }
+                } catch (Exception ignored) {
+                    /* both ways failed: the chip offers a retry */
+                }
+            }
+            final String foundVersion = version;
+            final String foundApk = apkUrl;
+            final String foundPage = pageUrl;
+            if (foundVersion.isEmpty()) {
+                app.runOnUiThread(() -> apply(app, "", "", "", false));
+                return;
+            }
+            final boolean newer = Catalog.compareVersions(foundVersion, app.versionName()) > 0;
+            app.runOnUiThread(() -> apply(app, foundVersion, foundApk, foundPage, newer));
         }, "update-check");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    /**
+     * Reads the latest release from the ordinary GitHub pages when the API is
+     * rate-limited (60 requests/hour per IP, shared on mobile networks):
+     * /releases/latest redirects to /releases/tag/&lt;tag&gt;, and the tag's
+     * expanded_assets fragment lists the downloadable APKs. No API quota.
+     */
+    private static String[] latestFromWeb() throws Exception {
+        String url = WEB + "/releases/latest";
+        String finalUrl = "";
+        for (int hop = 0; hop < 5; hop++) {
+            HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(15000);
+            connection.setRequestProperty("User-Agent", "UV-Studio-Mobile");
+            connection.setInstanceFollowRedirects(false);
+            try {
+                int code = connection.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = connection.getHeaderField("Location");
+                    if (location == null || location.trim().isEmpty()) return null;
+                    location = location.trim();
+                    if (location.startsWith("https://") || location.startsWith("http://")) {
+                        url = location;
+                    } else if (location.startsWith("/")) {
+                        url = "https://github.com" + location;
+                    } else {
+                        url = url.substring(0, url.lastIndexOf('/') + 1) + location;
+                    }
+                    continue;
+                }
+                if (code != 200) throw new Exception("HTTP " + code);
+                finalUrl = url;
+                break;
+            } finally {
+                connection.disconnect();
+            }
+        }
+        int marker = finalUrl.indexOf("/releases/tag/");
+        if (marker < 0) throw new Exception("No release tag");
+        String tag = finalUrl.substring(marker + "/releases/tag/".length());
+        int cut = tag.indexOf('?');
+        if (cut >= 0) tag = tag.substring(0, cut);
+        cut = tag.indexOf('#');
+        if (cut >= 0) tag = tag.substring(0, cut);
+        if (tag.isEmpty()) throw new Exception("No release tag");
+
+        String html = fetch(WEB + "/releases/expanded_assets/" + tag);
+        String apkUrl = "";
+        Matcher m = Pattern.compile("href=\"(/[^\"]*/releases/download/[^\"]+\\.apk)\"").matcher(html);
+        if (m.find()) {
+            apkUrl = "https://github.com" + m.group(1);
+        }
+        return new String[] {tag.replaceFirst("(?i)^v", ""), apkUrl, finalUrl};
     }
 
     private static void apply(final MainActivity app, String version, String apkUrl,
@@ -105,8 +183,10 @@ final class Updates {
         latestPageUrl = pageUrl;
         if (chip == null) return;
         if (version.isEmpty()) {
-            chip.setText("-");
+            chip.setText("Check failed");
             chip.setTextColor(Ui.MUTED);
+            chip.setBackground(Ui.rounded(0x14101320, px(app, 30), Ui.LINE, 1));
+            chip.setOnClickListener(v -> refresh(app));
             return;
         }
         if (!newer) {

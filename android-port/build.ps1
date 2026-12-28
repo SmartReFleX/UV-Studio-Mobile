@@ -88,7 +88,7 @@ Step 'link'
     --manifest (Join-Path $proj 'AndroidManifest.xml') `
     -A $assetsDir `
     --min-sdk-version 24 --target-sdk-version 34 `
-    --version-code 35 --version-name '1.4.1' `
+    --version-code 36 --version-name '1.4.1' `
     (Join-Path $build 'res.zip')
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
 
