@@ -115,6 +115,14 @@ final class AppsScreen extends ToolScreen {
                     found.add(bad);
                 }
             }
+            if (slots == Radio.APP_SLOT_COUNT_V8) {
+                /* Firmware 8 shows apps in their logical App Index order, not by slot. */
+                java.util.Collections.sort(found, (a, b) -> {
+                    int oa = a.order < Radio.APP_SLOT_COUNT_V8 ? a.order : 1000 + a.slot;
+                    int ob = b.order < Radio.APP_SLOT_COUNT_V8 ? b.order : 1000 + b.slot;
+                    return oa - ob;
+                });
+            }
             firmware = name;
             slotCount = slots;
             return found;
@@ -158,6 +166,7 @@ final class AppsScreen extends ToolScreen {
 
         listBox.removeAllViews();
         boolean any = false;
+        int logicalPosition = 0;
         for (Radio.AppInfo info : apps) {
             if (info.status == 2 || info.status == 6 || info.status == 7) continue;
             any = true;
@@ -182,7 +191,14 @@ final class AppsScreen extends ToolScreen {
 
             LinearLayout labels = new LinearLayout(app);
             labels.setOrientation(LinearLayout.VERTICAL);
-            labels.addView(Ui.text(app, "#" + (info.slot + 1) + "  " + info.name(), 14, Ui.TEXT, true));
+            String number;
+            if (slotCount == Radio.APP_SLOT_COUNT_V8 && info.installed()) {
+                logicalPosition++;
+                number = String.valueOf(logicalPosition);
+            } else {
+                number = String.valueOf(info.slot + 1);
+            }
+            labels.addView(Ui.text(app, "#" + number + "  " + info.name(), 14, Ui.TEXT, true));
             Catalog.Entry candidate = info.installed()
                     ? remote.get(key(info.name())) : null;
             boolean known = candidate != null && candidate.version != null
@@ -703,17 +719,19 @@ final class AppsScreen extends ToolScreen {
     }
 
     private void confirmRenumber() {
-        if (app.radio.pagedApps()) {
-            app.toast("Firmware 8 keeps the app order itself: renumbering is not needed.");
-            return;
-        }
-        if (apps.size() < 2) {
+        boolean pool = app.radio.pagedApps();
+        int installedCount = 0;
+        for (Radio.AppInfo info : apps) if (info.installed()) installedCount++;
+        if (installedCount < 2) {
             app.toast("Nothing to renumber.");
             return;
         }
         new AlertDialog.Builder(app)
                 .setTitle("Renumber apps?")
-                .setMessage("Installed apps are moved down to slots 1, 2, 3… keeping their "
+                .setMessage(pool
+                        ? "The apps are placed in positions 1, 2, 3... in their current order. "
+                        + "Firmware 8 stores the order separately: app data is not moved or rewritten."
+                        : "Installed apps are moved down to slots 1, 2, 3... keeping their "
                         + "current order. Images are copied through the external flash; "
                         + "do not unplug the cable.")
                 .setNegativeButton("Cancel", null)
@@ -726,6 +744,28 @@ final class AppsScreen extends ToolScreen {
         withRadio("app-renumber", progress -> {
             Radio.sleep(400);
             app.radio.deviceInfo(1500);
+
+            if (app.radio.pagedApps()) {
+                /* Firmware 8: only the logical App Index order changes (0x076A);
+                 * the app pages are never moved. Keep the old radio order, compacted. */
+                List<Radio.AppInfo> ordered = new ArrayList<>();
+                for (Radio.AppInfo info : snapshot) if (info.installed()) ordered.add(info);
+                java.util.Collections.sort(ordered, (a, b) -> {
+                    int oa = a.order < Radio.APP_SLOT_COUNT_V8 ? a.order : 1000 + a.slot;
+                    int ob = b.order < Radio.APP_SLOT_COUNT_V8 ? b.order : 1000 + b.slot;
+                    return oa - ob;
+                });
+                int moved = 0;
+                for (int index = 0; index < ordered.size(); index++) {
+                    Radio.AppInfo info = ordered.get(index);
+                    if (info.order == index) continue;
+                    progress.publish(Math.max(5, index * 95 / Math.max(1, ordered.size())),
+                            "Position " + (index + 1) + "/" + ordered.size());
+                    app.radio.appSetOrder(info.slot, index);
+                    moved++;
+                }
+                return moved;
+            }
 
             List<Integer> installed = new ArrayList<>();
             for (Radio.AppInfo info : snapshot) if (info.installed()) installed.add(info.slot);
@@ -757,7 +797,10 @@ final class AppsScreen extends ToolScreen {
             return moved;
         }, (value, error) -> {
             if (error != null) return;
-            finishProgress("Renumbered " + value + " slots", Ui.OK);
+            finishProgress(value == 0 ? "App order already numbered"
+                    : (slotCount == Radio.APP_SLOT_COUNT_V8
+                    ? "Renumbered " + value + (value == 1 ? " app" : " apps")
+                    : "Renumbered " + value + " slots"), Ui.OK);
             refresh();
         });
     }

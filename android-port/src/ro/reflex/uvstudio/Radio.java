@@ -48,6 +48,8 @@ final class Radio {
     static final int APP_VALIDATE_RESP = 0x0737;
     static final int APP_READ = 0x0760;
     static final int APP_READ_RESP = 0x0761;
+    static final int APP_ORDER = 0x076A;
+    static final int APP_ORDER_RESP = 0x076B;
 
     static final int FLASH_READ = 0x0738;
     static final int FLASH_READ_RESP = 0x0739;
@@ -723,6 +725,7 @@ final class Radio {
     static final class AppInfo {
         int slot;
         int status;
+        int order = 0xFF;
         byte[] header = new byte[APP_HDR_SIZE];
 
         boolean installed() {
@@ -772,7 +775,23 @@ final class Radio {
         info.slot = slot;
         info.status = reply.data[1] & 0xFF;
         System.arraycopy(reply.data, 2, info.header, 0, APP_HDR_SIZE);
+        if (reply.data.length > 2 + APP_HDR_SIZE) {
+            info.order = reply.data[2 + APP_HDR_SIZE] & 0xFF;
+        }
         return info;
+    }
+
+    /** v8: set a slot's 0-based logical App Index position (0x076A). */
+    void appSetOrder(int slot, int order) throws IOException {
+        byte[] payload = new byte[6];
+        payload[0] = (byte) slot;
+        payload[1] = (byte) order;
+        UvProtocol.putU32(payload, 2, ts & 0xFFFFFFFFL);
+        UvProtocol.Packet reply = cmd(APP_ORDER, payload, 10000, APP_ORDER_RESP);
+        if (reply == null) throw new IOException("App order timeout");
+        if ((reply.data[1] & 0xFF) != 0) {
+            throw new IOException("App order error " + (reply.data[1] & 0xFF));
+        }
     }
 
     void appErase(int slot) throws IOException {
