@@ -46,6 +46,8 @@ final class Radio {
     static final int APP_WRITE_RESP = 0x0735;
     static final int APP_VALIDATE = 0x0736;
     static final int APP_VALIDATE_RESP = 0x0737;
+    static final int APP_READ = 0x0760;
+    static final int APP_READ_RESP = 0x0761;
 
     static final int FLASH_READ = 0x0738;
     static final int FLASH_READ_RESP = 0x0739;
@@ -107,13 +109,36 @@ final class Radio {
     /* ===================================================================== */
 
     /** Sends 0x0514 and returns the ASCII firmware string. */
+    private String lastFirmware = "";
+
     String deviceInfo(int timeoutMs) throws IOException {
         ts = (int) (System.currentTimeMillis() & 0xFFFFFFFFL);
         byte[] payload = new byte[4];
         UvProtocol.putU32(payload, 0, ts & 0xFFFFFFFFL);
         UvProtocol.Packet reply = link.request(DEV_INFO, payload, timeoutMs, DEV_INFO_RESP);
         if (reply == null) throw new IOException("No answer from the radio");
-        return ascii(reply.data, 0, Math.min(32, reply.data.length));
+        lastFirmware = ascii(reply.data, 0, Math.min(32, reply.data.length));
+        return lastFirmware;
+    }
+
+    /** True on the v8 pool firmware: 96 header pages, apps paged across the pool. */
+    boolean pagedApps() {
+        return appSlotCount(lastFirmware) == 96;
+    }
+
+    /** APP_API_LEVEL of the running F4HWN release (0 when unknown). */
+    int appApiLevel() {
+        if (lastFirmware == null) return 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("v(\\d+)\\.(\\d+)\\.(\\d+)", java.util.regex.Pattern.CASE_INSENSITIVE)
+                .matcher(lastFirmware);
+        if (!m.find()) return 0;
+        int major = Integer.parseInt(m.group(1));
+        int minor = Integer.parseInt(m.group(2));
+        if (major >= 8) return 5;
+        if (major == 7) return 4;
+        if (major == 6) return minor >= 3 ? 3 : (minor >= 1 ? 2 : 1);
+        return 0;
     }
 
     boolean probe(int timeoutMs) {
@@ -684,6 +709,17 @@ final class Radio {
     static final int APP_ASSET_MAX = 0xF00;
     static final long APP_MAGIC = 0x31504146L; /* "FAP1" */
 
+    /* v8 app pool (app_overlay.h) */
+    static final int APP_POOL_PAGES = 192;
+    static final int APP_SLOT_COUNT_V8 = 96;
+    static final int APP_MAP_OFFSET = 0x64;
+    static final int APP_MAP_MAX = 64;
+    static final int APP_HDR_VERSION = 2;
+    static final int APP_FLAG_PAGED = 0x1000;
+    static final int APP_FLAG_BIG_SLOT = 0x2000;   /* header 1 only: big fixed slot */
+    static final int APP_FLAG_LOG_MASK = 0x00F0;
+    static final int APP_FLAG_LOG_SHIFT = 4;
+
     static final class AppInfo {
         int slot;
         int status;
@@ -723,6 +759,7 @@ final class Radio {
         if (!m.find()) return 16;
         int major = Integer.parseInt(m.group(1));
         int minor = Integer.parseInt(m.group(2));
+        if (major >= 8) return 96;
         if (major >= 7) return 64;
         if (major == 6 && minor > 1) return 48;
         return 16;
@@ -739,8 +776,14 @@ final class Radio {
     }
 
     void appErase(int slot) throws IOException {
+        appErase(slot, pagedApps() ? 1 : 0);
+    }
+
+    /** Erase a slot with an explicit 0x0732 mode: 0 keep config, 1 replace, 2 erase pages listed in the map. */
+    void appErase(int slot, int flag) throws IOException {
         byte[] payload = new byte[6];
         payload[0] = (byte) slot;
+        payload[1] = (byte) flag;
         UvProtocol.putU32(payload, 2, ts & 0xFFFFFFFFL);
         UvProtocol.Packet reply = cmd(APP_ERASE, payload, 30000, APP_ERASE_RESP);
         if (reply == null) throw new IOException("App erase timeout");
@@ -769,10 +812,305 @@ final class Radio {
         return reply.data[1] & 0xFF;
     }
 
-    /** Installs a .app image (64-byte FAP1 header + code + assets) into a slot. */
-    void installApp(int slot, byte[] app, Worker.Progress progress) throws IOException {
+    /* ------------------------------ v8 paged apps ------------------------------ */
+
+    /** Read from a slot at a logical offset (0x0760), through the slot's page map. */
+    byte[] appRead(int slot, int offset, int length) throws IOException {
+        byte[] payload = new byte[12];
+        payload[0] = (byte) slot;
+        UvProtocol.putU32(payload, 2, offset & 0xFFFFFFFFL);
+        UvProtocol.putU16(payload, 6, length);
+        UvProtocol.putU32(payload, 8, ts & 0xFFFFFFFFL);
+        UvProtocol.Packet reply = cmd(APP_READ, payload, 3000, APP_READ_RESP);
+        if (reply == null) throw new IOException("App read timeout");
+        if ((reply.data[1] & 0xFF) != 0) throw new IOException("App read error " + (reply.data[1] & 0xFF));
+        byte[] out = new byte[length];
+        System.arraycopy(reply.data, 8, out, 0, length);
+        return out;
+    }
+
+    /** Pages a slot's map lists, or null when the map is not valid. */
+    int[] appSlotMap(int slot) {
+        try {
+            byte[] raw = new byte[4 + 2 * APP_MAP_MAX];
+            for (int off = 0; off < raw.length; off += FLASH_CHUNK) {
+                int n = Math.min(FLASH_CHUNK, raw.length - off);
+                System.arraycopy(appRead(slot, APP_MAP_OFFSET + off, n), 0, raw, off, n);
+            }
+            int count = raw[2] & 0xFF;
+            if (count > APP_MAP_MAX) return null;
+            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+            crc.update(raw, 2, 2 + 2 * count);
+            int expected = (int) (crc.getValue() & 0xFFFF);
+            int stored = UvProtocol.u16(raw, 0);
+            if (expected != stored) return null;
+            int[] pages = new int[count];
+            for (int i = 0; i < count; i++) pages[i] = UvProtocol.u16(raw, 4 + 2 * i);
+            return pages;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String hex(byte[] data) {
+        StringBuilder out = new StringBuilder();
+        for (byte b : data) out.append(String.format("%02X", b & 0xFF));
+        return out.toString();
+    }
+
+    private static int sectors(int n) {
+        return (n + 0xFFF) / 0x1000;
+    }
+
+    private void writeSpan(int slot, int base, byte[] data, int[] done, int total,
+                           Worker.Progress progress, String label) throws IOException {
+        for (int off = 0; off < data.length; off += FLASH_CHUNK) {
+            int n = Math.min(FLASH_CHUNK, data.length - off);
+            byte[] chunk = new byte[n];
+            System.arraycopy(data, off, chunk, 0, n);
+            appWrite(slot, base + off, chunk);
+            done[0] += n;
+            if (progress != null) progress.publish(Math.max(1, Math.min(99, done[0] * 95 / Math.max(1, total))),
+                    label + " " + done[0] + "/" + total);
+        }
+    }
+
+    /** v8 install: the app is a header page plus the pool pages its map lists. */
+    int installAppPaged(int slot, byte[] app, Worker.Progress progress) throws IOException {
         if (app.length < APP_HDR_SIZE) throw new IOException("App file too short");
         if (UvProtocol.u32(app, 0) != APP_MAGIC) throw new IOException("Not a FAP1 app file");
+        if (UvProtocol.u16(app, 4) != APP_HDR_VERSION) {
+            throw new IOException("This .app is built for firmware 6/7 (header " + UvProtocol.u16(app, 4)
+                    + "); firmware 8 needs a v8 build of the app");
+        }
+        int codeSize = UvProtocol.u32(app, 8);
+        int flags = UvProtocol.u16(app, 18);
+        int assetSize = UvProtocol.u16(app, 60);
+        int logSectors = (flags & 0x00F0) >> 4;
+        int codeEnd = APP_HDR_SIZE + codeSize;
+        if (codeSize == 0 || codeEnd > app.length) throw new IOException("App file is truncated");
+        int assetsLength = app.length - codeEnd;
+        if (assetsLength != assetSize) throw new IOException("App asset size mismatch");
+
+        byte[] code = new byte[codeSize];
+        System.arraycopy(app, APP_HDR_SIZE, code, 0, codeSize);
+        byte[] assets = new byte[assetsLength];
+        System.arraycopy(app, codeEnd, assets, 0, assetsLength);
+
+        int nCode = sectors(codeSize);
+        int nAssets = sectors(Math.max(0, assetSize - APP_ASSET_MAX));
+        int need = nCode + nAssets + logSectors;
+        if (need > APP_MAP_MAX) throw new IOException("App needs " + need + " pages, the maximum is " + APP_MAP_MAX);
+
+        if (progress != null) progress.publish(2, "Scanning the app pool…");
+        java.util.Set<Integer> taken = new java.util.HashSet<>();
+        java.util.Set<Integer> appSlots = new java.util.HashSet<>();
+        for (int s = 0; s < APP_SLOT_COUNT_V8; s++) {
+            Radio.AppInfo info;
+            try {
+                info = appInfo(s, 1200);
+            } catch (IOException e) {
+                continue;
+            }
+            if (UvProtocol.u32(info.header, 0) == APP_MAGIC
+                    && UvProtocol.u16(info.header, 4) == APP_HDR_VERSION) {
+                taken.add(s);
+                appSlots.add(s);
+                int[] pages = appSlotMap(s);
+                if (pages != null) for (int p : pages) taken.add(p);
+            }
+        }
+        if (slot < 0 || slot >= APP_SLOT_COUNT_V8) throw new IOException("Slot " + slot + " is out of range");
+        if (appSlots.contains(slot)) {
+            /* updating the app already in this slot: its old pages become free */
+            taken.remove(slot);
+            int[] old = appSlotMap(slot);
+            if (old != null) for (int p : old) taken.remove(p);
+        } else if (taken.contains(slot)) {
+            /* The requested header page is a data page of another app (possible
+             * once the pool is full): installing there would overwrite that app.
+             * Move to the first free header page no map lists. */
+            int freeSlot = -1;
+            for (int s = 0; s < APP_SLOT_COUNT_V8; s++) {
+                if (!taken.contains(s)) {
+                    freeSlot = s;
+                    break;
+                }
+            }
+            if (freeSlot < 0) throw new IOException("No free app slot: every header page is in use");
+            slot = freeSlot;
+        }
+        taken.add(slot);
+
+        java.util.List<Integer> free = new java.util.ArrayList<>();
+        for (int p = APP_SLOT_COUNT_V8; p < APP_POOL_PAGES; p++) if (!taken.contains(p)) free.add(p);
+        for (int p = APP_SLOT_COUNT_V8 - 1; p >= 0; p--) if (!taken.contains(p)) free.add(p);
+        if (free.size() < need) {
+            throw new IOException("Not enough free pages: need " + (need + 1) + ", free " + (free.size() + 1));
+        }
+        int[] pages = new int[need];
+        for (int i = 0; i < need; i++) pages[i] = free.get(i);
+
+        /* the map: CRC32 low 16 bits over count, reserved and the page list */
+        byte[] body = new byte[2 + 2 * need];
+        body[0] = (byte) need;
+        body[1] = 0;
+        for (int i = 0; i < need; i++) UvProtocol.putU16(body, 2 + 2 * i, pages[i]);
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(body);
+        byte[] map = new byte[2 + body.length];
+        UvProtocol.putU16(map, 0, (int) (crc.getValue() & 0xFFFF));
+        System.arraycopy(body, 0, map, 2, body.length);
+
+        int total = code.length + assets.length;
+        int[] done = {0};
+
+        appErase(slot, 0);                                        /* header page, config kept */
+        writeSpan(slot, APP_MAP_OFFSET, map, done, total, progress, "Map");
+        /* Read the map back before asking the firmware to use it: if the bytes did
+         * not land, say so here instead of leaving a bare "erase error 5". */
+        try {
+            byte[] back = appRead(slot, APP_MAP_OFFSET, map.length);
+            if (!java.util.Arrays.equals(back, map)) {
+                throw new IOException("Map read back differs: wrote " + hex(map) + ", got " + hex(back)
+                        + " (slot " + (slot + 1) + ", pages " + java.util.Arrays.toString(pages) + ")");
+            }
+        } catch (IOException e) {
+            throw new IOException(e.getMessage() + " (slot " + (slot + 1)
+                    + ", pages " + java.util.Arrays.toString(pages) + ")");
+        }
+        try {
+            appErase(slot, 2);                                    /* the pages the map lists */
+        } catch (IOException e) {
+            throw new IOException(e.getMessage() + " (slot " + (slot + 1) + ", map " + hex(map)
+                    + ", pages " + java.util.Arrays.toString(pages) + ")");
+        }
+
+        writeSpan(slot, APP_IMG_OFFSET, code, done, total, progress, "Code");
+        int first = Math.min(assets.length, APP_ASSET_MAX);
+        byte[] head = new byte[first];
+        if (first > 0) {
+            System.arraycopy(assets, 0, head, 0, first);
+            writeSpan(slot, APP_ASSET_OFFSET, head, done, total, progress, "Assets");
+        }
+        byte[] tail = new byte[assets.length - first];
+        if (assets.length > first) {
+            System.arraycopy(assets, first, tail, 0, tail.length);
+            writeSpan(slot, (1 + nCode) * 0x1000, tail, done, total, progress, "Assets");
+        }
+
+        byte[] header = new byte[APP_HDR_SIZE];
+        System.arraycopy(app, 0, header, 0, APP_HDR_SIZE);
+        appWrite(slot, 0, header);                                /* header last */
+
+        /* Read the header back, and the code and assets of small apps too: a
+         * write that did not land would otherwise pass validation (the header
+         * is fine) and fail only at launch on the radio. */
+        byte[] headerBack = appRead(slot, 0, APP_HDR_SIZE);
+        if (!java.util.Arrays.equals(headerBack, header)) {
+            int at = 0;
+            while (at < header.length && headerBack[at] == header[at]) at++;
+            throw new IOException("Header read back differs at byte " + at + " (slot " + (slot + 1) + ")");
+        }
+        if (code.length + assets.length <= 48 * 1024) {
+            verifySpan(slot, APP_IMG_OFFSET, code);
+            if (first > 0) verifySpan(slot, APP_ASSET_OFFSET, head);
+            if (assets.length > first) verifySpan(slot, (1 + nCode) * 0x1000, tail);
+        }
+
+        int status = appValidate(slot);
+        if (status != 0) {
+            throw new IOException("App validation failed: " + statusText(status) + " (" + status + ")");
+        }
+        if (progress != null) progress.publish(100, "App installed");
+        return slot;
+    }
+
+    private void verifySpan(int slot, int base, byte[] data) throws IOException {
+        for (int off = 0; off < data.length; off += FLASH_CHUNK) {
+            int n = Math.min(FLASH_CHUNK, data.length - off);
+            byte[] back = appRead(slot, base + off, n);
+            for (int i = 0; i < n; i++) {
+                if (back[i] != data[off + i]) {
+                    throw new IOException("Verify failed at 0x" + Integer.toHexString(base + off + i)
+                            + ": wrote " + String.format("%02X", data[off + i] & 0xFF)
+                            + ", read " + String.format("%02X", back[i] & 0xFF));
+                }
+            }
+        }
+    }
+
+    private static String statusText(int status) {
+        switch (status) {
+            case 1: return "bad slot";
+            case 2: return "not an app";
+            case 3: return "ABI mismatch";
+            case 4: return "not committed";
+            case 5: return "bad size";
+            case 6: return "CRC error";
+            case 7: return "VMA mismatch";
+            case 8: return "auth error";
+            case 9: return "not supported by this firmware";
+            case 10: return "install chain aborted";
+            default: return "unknown error";
+        }
+    }
+
+    /**
+     * A header-1 app packed for the fixed slots (firmware 6/7) converted for the
+     * app pool (firmware 8), exactly as UV Studio's appConvertToPool: same code
+     * and ABI, header version 2, and the big-slot record log becoming 2 log
+     * sectors. Paged header-1 apps cannot be converted (their leaf directory
+     * changed): they must be rebuilt.
+     */
+    static byte[] convertAppToPool(byte[] app) throws IOException {
+        if (app.length < APP_HDR_SIZE) throw new IOException("App file too short");
+        if (UvProtocol.u32(app, 0) != APP_MAGIC) throw new IOException("Not a FAP1 app file");
+        int hdr = UvProtocol.u16(app, 4);
+        if (hdr == APP_HDR_VERSION) return app;
+        if (hdr != 1) throw new IOException("Unsupported app header version " + hdr);
+        int codeSize = UvProtocol.u32(app, 8);
+        int flags = UvProtocol.u16(app, 18);
+        int assetSize = UvProtocol.u16(app, 60);
+        int codeEnd = APP_HDR_SIZE + codeSize;
+        if (codeSize == 0 || codeEnd > app.length || app.length - codeEnd != assetSize) {
+            throw new IOException("App file is truncated or has a bad asset size");
+        }
+        if ((flags & APP_FLAG_PAGED) != 0 || codeSize > APP_CODE_MAX) {
+            throw new IOException("This paged app was built for fixed app slots: "
+                    + "it must be rebuilt for the app pool");
+        }
+        if (assetSize > APP_ASSET_MAX) {
+            throw new IOException("App assets are too large for the app pool");
+        }
+        byte[] out = app.clone();
+        UvProtocol.putU16(out, 4, APP_HDR_VERSION);
+        int converted = flags & ~(APP_FLAG_BIG_SLOT | APP_FLAG_LOG_MASK);
+        if ((flags & APP_FLAG_BIG_SLOT) != 0) converted |= 2 << APP_FLAG_LOG_SHIFT;
+        UvProtocol.putU16(out, 18, converted);
+        int logSectors = (converted & APP_FLAG_LOG_MASK) >> APP_FLAG_LOG_SHIFT;
+        if (sectors(codeSize) + sectors(Math.max(0, assetSize - APP_ASSET_MAX)) + logSectors
+                > APP_MAP_MAX) {
+            throw new IOException("App does not fit the app pool");
+        }
+        return out;
+    }
+
+    /** Installs a .app image (64-byte FAP1 header + code + assets) into a slot. */
+    int installApp(int slot, byte[] app, Worker.Progress progress) throws IOException {
+        if (pagedApps()) {
+            if (app.length >= APP_HDR_SIZE && UvProtocol.u16(app, 4) == 1) {
+                if (progress != null) progress.publish(1, "Converting for the app pool…");
+                app = convertAppToPool(app);
+            }
+            return installAppPaged(slot, app, progress);
+        }
+        if (app.length < APP_HDR_SIZE) throw new IOException("App file too short");
+        if (UvProtocol.u32(app, 0) != APP_MAGIC) throw new IOException("Not a FAP1 app file");
+        if (UvProtocol.u16(app, 4) == APP_HDR_VERSION) {
+            throw new IOException("This app is built for the app pool (firmware 8); "
+                    + "this firmware uses fixed slots");
+        }
 
         int codeSize = UvProtocol.u32(app, 8);
         int assetSize = UvProtocol.u16(app, 60);
@@ -814,10 +1152,11 @@ final class Radio {
         appWrite(slot, 0, header);
 
         int status = appValidate(slot);
-        if (status != 0 && status != 3 && status != 9) {
-            throw new IOException("App validation failed (code " + status + ")");
+        if (status != 0) {
+            throw new IOException("App validation failed: " + statusText(status) + " (" + status + ")");
         }
         if (progress != null) progress.publish(100, "App installed");
+        return slot;
     }
 
     /** Reads one whole 8 KiB app slot from the external flash. */

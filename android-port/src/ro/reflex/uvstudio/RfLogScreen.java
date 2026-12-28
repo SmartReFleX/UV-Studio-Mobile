@@ -131,7 +131,12 @@ final class RfLogScreen {
                 state.setText("No radio connected.");
                 return;
             }
-            state.setText("Streaming… waiting for the first RF log packet.");
+            if (app.radio.pagedApps()) {
+                state.setText("Streaming... On firmware 8 logging is off by default: enable RfLog in the radio's menu "
+                        + "(the RF Log app shows the same log).");
+            } else {
+                state.setText("Streaming… waiting for the first RF log packet.");
+            }
         });
 
         keepalive = new Thread(() -> {

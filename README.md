@@ -16,12 +16,11 @@ Made by **Claudiu Panga** (SmartReFleX) — https://github.com/SmartReFleX
 ![Home](docs/home.jpg)
 ![Live view](docs/live-view.jpg)
 
-> **Status: first public build (1.2.1), under community testing.** Tested on a
-> UV-K1 only — the UV-K5 V3 runs the same code path but has not been tried on
-> that hardware. Firmware flashing, calibration writes and external-flash writes
-> have not been validated outside my own radio either. Back up the calibration
-> data before writing anything. Provided as is, with no warranty; use it at your
-> own risk.
+> **Status: public build (1.4.0).** Firmware 6.x and 7.x keep the fixed-slot
+> app flow; firmware 8.0.x (Fusion) is supported with its app pool. Tested by
+> the community on UV-K1 and UV-K5 V3 radios. Back up the calibration data
+> before writing anything. Provided as is, with no warranty; use it at your own
+> risk.
 
 ## Features
 
@@ -30,10 +29,10 @@ Made by **Claudiu Panga** (SmartReFleX) — https://github.com/SmartReFleX
 | **Live view** | 128×64 radio screen drawn natively, full keypad with the secondary labels, LEDs, deep sleep, restart |
 | **Flash firmware** | DFU flashing page by page, then the asset pack; local `.bin` or the firmware catalog |
 | **Firmware slots** | Multiboot: list, write (local or catalog), erase, reset slot settings |
-| **Install applications** | Overlay apps: list, install from a local `.app` or from the official + community catalogs, see when a newer version exists, upgrade in place, delete, renumber |
+| **Install applications** | Overlay apps: list, install from a local `.app` or from the official + community catalogs (filtered by the connected firmware), view 128×64 previews, upgrade in place, delete; on firmware 8 the app pool is used and old fixed-slot community apps are converted at install; `Renumber` is off on firmware 8 |
 | **Calibration** | 512 B backup and restore (`calibration.dat`) |
 | **Boot logo** | Read the logo to PNG, upload an image with threshold and invert |
-| **RF log** | Live stream, table with aligned columns, CSV export |
+| **RF log** | Live stream, table with aligned columns, CSV export; on firmware 8 enable `RfLog` in the radio's menu first (the log screen shows this hint) |
 | **External flash** | 2 MiB dump and sector-by-sector restore |
 | **USB devices** | Diagnostic: everything Android sees on the bus |
 | **Device info** | Firmware string, calibration offset, optional services |
@@ -42,9 +41,26 @@ The app works offline; only the firmware and app catalogs use the network.
 Downloads are validated before anything is written (firmware package trailer,
 app FAP1 header, community catalog apps by SHA-256).
 
+## Firmware support
+
+| Firmware | App storage | Notes |
+| --- | --- | --- |
+| 6.x | fixed slots (16, 48 from 6.2) | unchanged flow; community catalog and previews work |
+| 7.x | fixed slots (64) | unchanged flow; v8-only community apps are hidden |
+| 8.0.x Fusion | app pool: 192 pages of 4 KiB, 96 slots | page-map install, delete and upgrade; header-1 community apps converted at install; `Renumber` disabled; RF log enabled from the radio's `RfLog` menu |
+
+The app catalog reads the firmware version from the radio and offers only the
+apps that run on it, labelling each as *firmware 8+ (app pool)* or
+*firmware 6/7*, with old builds marked *converted on install* when the radio
+uses the app pool.
+
+**Known limitation:** the official APRS app (APRS 0.5 in the v8.0.0 archive)
+does not launch and shows no size on the radio even when installed from the
+official UV Studio website; this is an upstream firmware/app issue.
+
 ## Install
 
-1. Download `UV-Studio-Mobile-1.2.1.apk` from the **Releases** page.
+1. Download `UV-Studio-Mobile-1.4.0.apk` from the **Releases** page.
 2. Open it on the phone and allow installation from unknown sources.
 3. Connect the radio with a **USB-C OTG** cable (the phone is the host).
 4. Start the app, tap **Connect** and accept the Android USB permission.
@@ -62,7 +78,7 @@ No Gradle: the build script drives the Android SDK command line tools directly
 powershell -NoProfile -ExecutionPolicy Bypass -File .\android-port\build.ps1 -Clean
 ```
 
-Output: `android-port/apk/UV-Studio-Mobile-1.2.1.apk`. Requirements: JDK 17,
+Output: `android-port/apk/UV-Studio-Mobile-1.4.0.apk`. Requirements: JDK 17,
 Android SDK platform 35 and build-tools 35.0.0; `android-port/tools/get-toolchain.ps1`
 fetches them into `%LOCALAPPDATA%\uvk-build`.
 

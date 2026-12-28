@@ -31,6 +31,7 @@ final class AppsScreen extends ToolScreen {
     private boolean catalogDone = false;
     private String officialError = null;
     private String communityError = null;
+    private int lastCatalogHidden = 0;
 
     /** Result of one catalog pass, kept whole so the UI can explain what happened. */
     private static final class CatalogData {
@@ -256,7 +257,9 @@ final class AppsScreen extends ToolScreen {
         if (id.endsWith(".app")) id = id.substring(0, id.length() - 4);
         /* File names and header names differ in spacing and punctuation:
          * "APRSRX.app" vs "APRS RX", "CWPRACTICE.app" vs "CW PRACTICE". */
-        return id.replaceAll("[^a-z0-9]", "");
+        id = id.replaceAll("[^a-z0-9]", "");
+        /* DSC RX shipped as ATIS DSC RX before v8: one catalog identity, as in UV Studio. */
+        return id.equals("dscrx") ? "atisdscrx" : id;
     }
 
     /** Compares the installed apps against the catalogs, once the list is known. */
@@ -283,14 +286,20 @@ final class AppsScreen extends ToolScreen {
                 data.communityError = e.getMessage();
             }
 
+            /* Know which build of each catalog entry runs on this radio before
+             * matching anything: fixed slots take header 1 (firmware 6/7), the
+             * app pool takes header 2 or a header 1 build converted at install. */
+            boolean pool = app.radio.pagedApps();
+            int api = app.radio.appApiLevel();
             java.util.Map<String, Catalog.Entry> best = new java.util.HashMap<>();
             for (Catalog.Entry entry : data.entries) {
-                if (entryKey(entry).isEmpty()) continue;
-                String id = entryKey(entry);
+                Catalog.Entry usable = Catalog.forRadio(entry, pool, api);
+                if (usable == null || entryKey(usable).isEmpty()) continue;
+                String id = entryKey(usable);
                 Catalog.Entry previous = best.get(id);
                 if (previous == null
-                        || Catalog.compareVersions(entry.version, previous.version) > 0) {
-                    best.put(id, entry);
+                        || Catalog.compareVersions(usable.version, previous.version) > 0) {
+                    best.put(id, usable);
                 }
             }
 
@@ -298,6 +307,7 @@ final class AppsScreen extends ToolScreen {
              * 64-byte FAP1 header of the installed ones to learn their version. */
             int done = 0;
             int total = 0;
+            int failed = 0;
             for (Radio.AppInfo info : snapshot) if (info.installed()) total++;
             for (Radio.AppInfo info : snapshot) {
                 if (!info.installed()) continue;
@@ -308,15 +318,18 @@ final class AppsScreen extends ToolScreen {
                 progress.publish(35 + done * 60 / Math.max(1, total),
                         "Checking " + info.name() + "…");
                 try {
-                    byte[] file = Catalog.download(entry.url, null, 0, 100, entry.sha256);
+                    byte[] file = Catalog.head(entry.url, Radio.APP_HDR_SIZE);
+                    if (file == null) {
+                        /* host unreachable or no Range: do not stall on every app */
+                        if (++failed >= 3) break;
+                        continue;
+                    }
+                    failed = 0;
                     if (file.length >= Radio.APP_HDR_SIZE
                             && UvProtocol.u32(file, 0) == Radio.APP_MAGIC) {
                         String version = Radio.ascii(file, 36, 16);
                         if (!version.isEmpty()) {
-                            best.put(id, new Catalog.Entry(entry.name, version,
-                                    entry.edition, entry.size, entry.url, entry.sha256,
-                                    entry.community, entry.author, entry.description,
-                                    entry.screen));
+                            best.put(id, entry.withVersion(version));
                         }
                     }
                 } catch (Exception ignored) { /* keep going, one app at a time */ }
@@ -330,6 +343,7 @@ final class AppsScreen extends ToolScreen {
                 catalogDone = true;
                 officialError = error.getMessage();
                 render();
+                finishProgress("Could not read the catalog", Ui.WARN);
                 return;
             }
             catalogDone = true;
@@ -346,6 +360,9 @@ final class AppsScreen extends ToolScreen {
                 }
             }
             render();
+            finishProgress(updateCount > 0
+                    ? updateCount + (updateCount == 1 ? " update available" : " updates available")
+                    : "Apps are up to date", Ui.MUTED);
         });
     }
 
@@ -355,7 +372,10 @@ final class AppsScreen extends ToolScreen {
                 .setMessage("Slot " + (slot + 1) + ": " + versionAt(slot)
                         + " → " + entry.version + "\n\n"
                         + entry.size + " bytes, checked against the catalog SHA-256 before "
-                        + "anything is written. The slot is erased and rewritten.")
+                        + "anything is written. The slot is erased and rewritten."
+                        + (app.radio.pagedApps() && entry.hdrVersion == 1
+                        ? "\n\nThis build is for firmware 6/7: it will be converted for the app pool."
+                        : ""))
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Upgrade", (dialog, which) -> downloadInto(slot, entry))
                 .show();
@@ -400,19 +420,34 @@ final class AppsScreen extends ToolScreen {
             Radio.sleep(300);
             String firmware = app.radio.deviceInfo(1500);
 
+            progress.publish(12, "Updating screen previews…");
+            AppScreens.refresh(app);
+
+            boolean pool = app.radio.pagedApps();
+            int api = app.radio.appApiLevel();
             List<Catalog.Entry> all = new ArrayList<>();
+            int hidden = 0;
             progress.publish(25, "Reading the official catalog…");
             try {
-                all.addAll(Catalog.apps(firmware));
+                for (Catalog.Entry entry : Catalog.apps(firmware)) {
+                    Catalog.Entry usable = Catalog.forRadio(entry, pool, api);
+                    if (usable != null) all.add(usable);
+                    else hidden++;
+                }
             } catch (Exception ignored) {
                 /* no published folder for this firmware */
             }
             progress.publish(55, "Reading the community catalog…");
             try {
-                all.addAll(Catalog.community());
+                for (Catalog.Entry entry : Catalog.community()) {
+                    Catalog.Entry usable = Catalog.forRadio(entry, pool, api);
+                    if (usable != null) all.add(usable);
+                    else hidden++;
+                }
             } catch (Exception ignored) {
                 /* offline or catalog moved */
             }
+            lastCatalogHidden = hidden;
             if (all.isEmpty()) throw new Exception("No apps found in the catalogs");
             return all;
         }, (value, error) -> {
@@ -430,6 +465,13 @@ final class AppsScreen extends ToolScreen {
         LinearLayout box = new LinearLayout(app);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(4), dp(6), dp(4), dp(6));
+
+        if (lastCatalogHidden > 0) {
+            box.addView(Ui.body(app, lastCatalogHidden + (lastCatalogHidden == 1
+                    ? " app in the catalogs does not run on this firmware and is not shown."
+                    : " apps in the catalogs do not run on this firmware and are not shown.")));
+            box.addView(Ui.divider(app));
+        }
 
         ScrollView scroll = new ScrollView(app);
         scroll.addView(box);
@@ -488,9 +530,15 @@ final class AppsScreen extends ToolScreen {
                 if (meta.length() > 0) meta.append(" · ");
                 meta.append(Math.round(entry.size / 1024f)).append(" KB");
             }
-            if (meta.length() > 0) {
-                labels.addView(Ui.text(app, meta.toString(), 11, Ui.MUTED, false));
+            if (meta.length() > 0) meta.append(" · ");
+            if (entry.hdrVersion == 2) {
+                meta.append("firmware 8+ (app pool)");
+            } else if (app.radio.pagedApps()) {
+                meta.append("firmware 6/7 (converted on install)");
+            } else {
+                meta.append("firmware 6/7");
             }
+            labels.addView(Ui.text(app, meta.toString(), 11, Ui.MUTED, false));
             row.addView(labels, new LinearLayout.LayoutParams(0,
                     LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -597,11 +645,10 @@ final class AppsScreen extends ToolScreen {
         withRadio("app-install", progress -> {
             Radio.sleep(500);
             app.radio.deviceInfo(1500);
-            app.radio.installApp(slot, bytes, progress);
-            return true;
+            return app.radio.installApp(slot, bytes, progress);
         }, (value, error) -> {
             if (error != null) return;
-            finishProgress("App installed in slot " + (slot + 1), Ui.OK);
+            finishProgress("App installed in slot " + (value + 1), Ui.OK);
             refresh();
         });
     }
@@ -656,6 +703,10 @@ final class AppsScreen extends ToolScreen {
     }
 
     private void confirmRenumber() {
+        if (app.radio.pagedApps()) {
+            app.toast("Firmware 8 keeps the app order itself: renumbering is not needed.");
+            return;
+        }
         if (apps.size() < 2) {
             app.toast("Nothing to renumber.");
             return;

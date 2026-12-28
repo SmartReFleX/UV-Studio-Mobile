@@ -47,19 +47,34 @@ final class Catalog {
         final String author;
         final String description;
         final String screen;
+        /** 1 = fixed slots (firmware 6/7), 2 = app pool (firmware 8), 0 = not classified. */
+        final int hdrVersion;
+        /** APP_API_LEVEL minimum required, 0 when unknown. */
+        final int apiMin;
+        /** FAP1 header flags (APP_FLAG_PAGED, APP_FLAG_BIG_SLOT, log sectors). */
+        final int flags;
+        /** Older-firmware (header 1) build kept by a community entry, or null. */
+        Entry legacy;
 
         Entry(String name, String version, String edition, int size, String url) {
-            this(name, version, edition, size, url, null, false, "", "", "");
+            this(name, version, edition, size, url, null, false, "", "", "", 0, 0, 0);
         }
 
         Entry(String name, String version, String edition, int size, String url,
               String sha256, boolean community) {
-            this(name, version, edition, size, url, sha256, community, "", "", "");
+            this(name, version, edition, size, url, sha256, community, "", "", "", 0, 0, 0);
         }
 
         Entry(String name, String version, String edition, int size, String url,
               String sha256, boolean community, String author, String description,
               String screen) {
+            this(name, version, edition, size, url, sha256, community, author, description,
+                    screen, 0, 0, 0);
+        }
+
+        Entry(String name, String version, String edition, int size, String url,
+              String sha256, boolean community, String author, String description,
+              String screen, int hdrVersion, int apiMin, int flags) {
             this.name = name;
             this.version = version;
             this.edition = edition;
@@ -70,6 +85,16 @@ final class Catalog {
             this.author = author;
             this.description = description;
             this.screen = screen;
+            this.hdrVersion = hdrVersion;
+            this.apiMin = apiMin;
+            this.flags = flags;
+        }
+
+        Entry withVersion(String newVersion) {
+            Entry copy = new Entry(name, newVersion, edition, size, url, sha256, community,
+                    author, description, screen, hdrVersion, apiMin, flags);
+            copy.legacy = legacy;
+            return copy;
         }
 
         int major() {
@@ -154,6 +179,9 @@ final class Catalog {
         if (folder == null) throw new Exception("The app catalog is empty");
 
         JSONArray files = getArray(API + "/archive/apps/" + folder + "?ref=main");
+        /* The folder matches the firmware version, so its apps are that
+         * firmware's header generation: v8 is the app pool (header 2). */
+        int hdr = versionMajor(folder.substring(1)) >= 8 ? 2 : 1;
         List<Entry> out = new ArrayList<>();
         for (int i = 0; i < files.length(); i++) {
             JSONObject file = files.getJSONObject(i);
@@ -162,10 +190,19 @@ final class Catalog {
             String url = file.optString("download_url", "");
             if (url.isEmpty()) continue;
             String label = name.replaceAll("(?i)\\.app$", "");
-            out.add(new Entry(name, "", label, file.optInt("size", 0), url));
+            out.add(new Entry(name, "", label, file.optInt("size", 0), url,
+                    null, false, "", "", "", hdr, 0, 0));
         }
         Collections.sort(out, (a, b) -> a.edition.compareToIgnoreCase(b.edition));
         return out;
+    }
+
+    private static int versionMajor(String version) {
+        try {
+            return Integer.parseInt(version.split("\\.")[0]);
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     /** Community catalog published by the radio community (apps.json, format 1). */
@@ -220,21 +257,67 @@ final class Catalog {
 
         for (int i = 0; i < apps.length(); i++) {
             JSONObject item = apps.getJSONObject(i);
-            String file = item.optString("file", "");
-            String sha = item.optString("sha256", "").toLowerCase();
-            if (!file.matches("apps/[\\w.-]+/[\\w.-]+/[A-Za-z0-9]+\\.app")) continue;
-            if (!sha.matches("[0-9a-f]{64}")) continue;
-
-            String name = item.optString("name", item.optString("id", "app"));
-            String version = item.optString("version", "");
-            out.add(new Entry(file, version, name, item.optInt("size", 0),
-                    base + "/" + file, sha, true,
-                    item.optString("author", ""),
-                    item.optString("description", ""),
-                    item.optString("screen", "")));
+            Entry main = communityEntry(base, item, item);
+            if (main == null) continue;
+            JSONObject legacyItem = item.optJSONObject("legacy");
+            if (legacyItem != null) {
+                Entry legacy = communityEntry(base, item, legacyItem);
+                if (legacy != null && legacy.hdrVersion == 1) main.legacy = legacy;
+            }
+            out.add(main);
         }
         Collections.sort(out, (a, b) -> a.edition.compareToIgnoreCase(b.edition));
         return out;
+    }
+
+    /** One installable version of a community entry (the entry itself or its legacy block). */
+    private static Entry communityEntry(String base, JSONObject main, JSONObject item) {
+        String file = item.optString("file", "");
+        String sha = item.optString("sha256", "").toLowerCase();
+        if (!file.matches("apps/[\\w.-]+/[\\w.-]+/[A-Za-z0-9]+\\.app")) return null;
+        if (!sha.matches("[0-9a-f]{64}")) return null;
+        /* An entry without "hdr" predates header version 2: it is a version 1 app. */
+        int hdr = item.has("hdr") ? item.optInt("hdr", 1) : 1;
+        if (hdr != 1 && hdr != 2) return null;
+        String version = item.optString("version", "");
+        if (version.isEmpty()) return null;
+        return new Entry(file, version,
+                main.optString("name", main.optString("id", "app")),
+                item.has("size") ? item.optInt("size", 0) : main.optInt("size", 0),
+                base + "/" + file, sha, true,
+                main.optString("author", ""),
+                main.optString("description", ""),
+                main.optString("screen", ""),
+                hdr, item.optInt("api", 0), item.optInt("flags", 0));
+    }
+
+    /** True when this build can run on the app pool directly or after conversion. */
+    static boolean convertibleToPool(Entry entry) {
+        if (entry.hdrVersion == 2) return true;
+        if (entry.hdrVersion != 1) return false;
+        /* A paged fixed-slot app changed its leaf directory (FLV1 -> FLV2): rebuild only. */
+        return (entry.flags & 0x1000) == 0;
+    }
+
+    /**
+     * The build of a catalog entry that runs on the connected radio, the same
+     * choice UV Studio's web client makes: older firmware (fixed slots) takes
+     * header 1 only; the app pool (firmware 8) takes header 2, or a header 1
+     * build converted at install. API minimum is honoured when known.
+     */
+    static Entry forRadio(Entry entry, boolean pool, int apiLevel) {
+        Entry[] variants = entry.legacy != null
+                ? new Entry[] {entry, entry.legacy} : new Entry[] {entry};
+        for (Entry candidate : variants) {
+            if (apiLevel > 0 && candidate.apiMin > apiLevel) continue;
+            if (!pool) {
+                if (candidate.hdrVersion == 1) return candidate;
+            } else if (candidate.hdrVersion == 2
+                    || (candidate.hdrVersion == 1 && convertibleToPool(candidate))) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     /** "fusion v7.03.01" or "fusion_k1_v7.03.01.bin" -> "7.03.01". */
@@ -268,6 +351,45 @@ final class Catalog {
 
     static byte[] download(String url, Worker.Progress progress, int from, int to) throws Exception {
         return download(url, progress, from, to, null);
+    }
+
+    /** Reads only the first {@code count} bytes of a remote file (HTTP Range), or null. */
+    static byte[] head(String url, int count) {
+        byte[] out = headOnce(url, count, 4000, 6000);
+        if (out == null && url.startsWith("https://raw.githubusercontent.com/")) {
+            /* same mirror fallback the community catalog uses */
+            String rest = url.substring("https://raw.githubusercontent.com/".length());
+            String[] p = rest.split("/", 4);
+            if (p.length == 4) {
+                out = headOnce("https://cdn.jsdelivr.net/gh/" + p[0] + "/" + p[1] + "@" + p[2] + "/" + p[3],
+                        count, 4000, 6000);
+            }
+        }
+        return out;
+    }
+
+    private static byte[] headOnce(String url, int count, int connectMs, int readMs) {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setConnectTimeout(connectMs);
+            connection.setReadTimeout(readMs);
+            connection.setRequestProperty("User-Agent", "UV-Studio-Mobile");
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            connection.setRequestProperty("Range", "bytes=0-" + (count - 1));
+            int code = connection.getResponseCode();
+            if (code != 200 && code != 206) return null;
+            try (InputStream in = connection.getInputStream()) {
+                byte[] buf = new byte[count];
+                int n = 0, r;
+                while (n < count && (r = in.read(buf, n, count - n)) > 0) n += r;
+                return n == count ? buf : null;
+            }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
     }
 
     static byte[] download(String url, Worker.Progress progress, int from, int to,
