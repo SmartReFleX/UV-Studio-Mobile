@@ -16,7 +16,7 @@ Made by **Claudiu Panga** (SmartReFleX) — https://github.com/SmartReFleX
 ![Home](docs/home.jpg)
 ![Live view](docs/live-view.jpg)
 
-> **Status: public build (1.4.1).** Firmware 6.x and 7.x keep the fixed-slot
+> **Status: public build (1.4.0).** Firmware 6.x and 7.x keep the fixed-slot
 > app flow; firmware 8.0.x (Fusion) is supported with its app pool. Tested by
 > the community on UV-K1 and UV-K5 V3 radios. Back up the calibration data
 > before writing anything. Provided as is, with no warranty; use it at your own
@@ -60,7 +60,7 @@ official UV Studio website; this is an upstream firmware/app issue.
 
 ## Install
 
-1. Download `UV-Studio-Mobile-1.4.1.apk` from the **Releases** page.
+1. Download `UV-Studio-Mobile-1.4.0.apk` from the **Releases** page.
 2. Open it on the phone and allow installation from unknown sources.
 3. Connect the radio with a **USB-C OTG** cable (the phone is the host).
 4. Start the app, tap **Connect** and accept the Android USB permission.
@@ -78,7 +78,7 @@ No Gradle: the build script drives the Android SDK command line tools directly
 powershell -NoProfile -ExecutionPolicy Bypass -File .\android-port\build.ps1 -Clean
 ```
 
-Output: `android-port/apk/UV-Studio-Mobile-1.4.1.apk`. Requirements: JDK 17,
+Output: `android-port/apk/UV-Studio-Mobile-1.4.0.apk`. Requirements: JDK 17,
 Android SDK platform 35 and build-tools 35.0.0; `android-port/tools/get-toolchain.ps1`
 fetches them into `%LOCALAPPDATA%\uvk-build`.
 
